@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized film strip + broom/sparkle representing segmented video cleanup -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,32 C30,28.7 32.7,26 36,26 L72,26 C75.3,26 78,28.7 78,32 L78,76 C78,79.3 75.3,82 72,82 L36,82 C32.7,82 30,79.3 30,76 Z M36,34 L36,42 L42,42 L42,34 Z M36,50 L36,58 L42,58 L42,50 Z M36,66 L36,74 L42,74 L42,66 Z M66,34 L66,42 L72,42 L72,34 Z M66,50 L66,58 L72,58 L72,50 Z M66,66 L66,74 L72,74 L72,66 Z M47,42 L47,66 L64,54 Z" />
+</vector>
