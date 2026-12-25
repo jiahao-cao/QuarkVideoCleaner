@@ -27,7 +27,8 @@ sealed class FileTarget {
 
     data class SafDirectory(
         val treeUri: String,
-        val relativePathSegments: List<String>,
+        val documentId: String,
+        val isTreeRoot: Boolean = false,
         val companionFileUris: List<String> = emptyList()
     ) : FileTarget()
 }
@@ -50,7 +51,7 @@ data class VideoSegmentGroup(
 
 sealed class EmptyFolderTarget {
     data class LocalPath(val path: String) : EmptyFolderTarget()
-    data class SafPath(val treeUri: String, val relativePathSegments: List<String>) : EmptyFolderTarget()
+    data class SafDocument(val treeUri: String, val documentId: String) : EmptyFolderTarget()
 }
 
 data class EmptyFolderItem(
