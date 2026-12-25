@@ -54,11 +54,19 @@ class QuarkVideoScanner(private val context: Context) {
 
         /**
          * Top-level personal media / system folders skipped during Full-Storage scan
-         * for both safety (never touch user photos/music/game OBBs) and huge speed gains.
+         * for both safety (never touch user photos/music/chat media/game OBBs) and huge speed gains.
          */
         private val FULL_SCAN_PROTECTED_TOP_DIRS = setOf(
-            "dcim", "pictures", "music", "alarms", "notifications",
+            "android", "dcim", "pictures", "music", "alarms", "notifications",
             "ringtones", "podcasts", "audiobooks", "recordings", "lost.dir"
+        )
+
+        /**
+         * Deep chat/gallery folders skipped anywhere during Full-Storage scan
+         * (often contain 50,000+ chat images/thumbnails that stall scanning).
+         */
+        private val FULL_SCAN_SKIP_SUBDIR_NAMES = setOf(
+            "micromsg", "weixin", ".thumbnails", ".gallery", "cloudclone"
         )
 
         /**
@@ -300,10 +308,9 @@ class QuarkVideoScanner(private val context: Context) {
         if (!visitedPaths.add(absPath)) return false
 
         val readablePath = toReadableLocalPath(dir, externalRoot)
-        // Skip Android/obb (game data) and unreadable Android/data in full scan
         if (isFullScan) {
-            val lowerPath = readablePath.lowercase(Locale.ROOT)
-            if (lowerPath == "android/obb" || lowerPath.startsWith("android/obb/")) {
+            val lowerName = dir.name.lowercase(Locale.ROOT)
+            if (lowerName in FULL_SCAN_SKIP_SUBDIR_NAMES) {
                 return false
             }
         }
@@ -337,59 +344,10 @@ class QuarkVideoScanner(private val context: Context) {
             }
         }
 
-        val directFiles = mutableListOf<FileEntryInfo>()
-        val directFileObjects = mutableListOf<File>()
-        val subDirs = mutableListOf<File>()
-
-        val listedOk = runCatching {
-            Files.newDirectoryStream(dir.toPath()).use { stream ->
-                for (entry in stream) {
-                    val attrs = runCatching {
-                        Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                    }.getOrNull() ?: continue
-
-                    if (attrs.isSymbolicLink) continue
-                    val name = entry.fileName?.toString() ?: continue
-                    val fileObj = entry.toFile()
-                    if (attrs.isDirectory) {
-                        subDirs.add(fileObj)
-                    } else if (attrs.isRegularFile) {
-                        directFileObjects.add(fileObj)
-                        directFiles.add(
-                            FileEntryInfo(
-                                name = name,
-                                sizeBytes = attrs.size(),
-                                isDirectory = false,
-                                lastModified = attrs.lastModifiedTime().toMillis()
-                            )
-                        )
-                    }
-                }
-            }
-            true
-        }.getOrElse {
-            val children = dir.listFiles() ?: return false
-            for (child in children) {
-                if (child.isDirectory) {
-                    subDirs.add(child)
-                } else {
-                    directFileObjects.add(child)
-                    directFiles.add(
-                        FileEntryInfo(
-                            name = child.name,
-                            sizeBytes = child.length(),
-                            isDirectory = false,
-                            lastModified = child.lastModified()
-                        )
-                    )
-                }
-            }
-            true
-        }
-
-        if (!listedOk) return false
-
-        if (directFiles.isEmpty() && subDirs.isEmpty()) {
+        // Fast listing: separate directories and files WITHOUT calling length()/lastModified()
+        // on unrelated files (avoids tens of thousands of slow FUSE stat syscalls!).
+        val children = dir.listFiles() ?: return false
+        if (children.isEmpty()) {
             if (depth > 0) {
                 emptyFolders.add(
                     EmptyFolderItem(
@@ -404,8 +362,19 @@ class QuarkVideoScanner(private val context: Context) {
             return true
         }
 
-        // 1. Check if this leaf folder is a segmented video package
-        if (subDirs.isEmpty()) {
+        val directFileObjects = mutableListOf<File>()
+        val subDirs = mutableListOf<File>()
+
+        for (child in children) {
+            if (child.isDirectory) {
+                subDirs.add(child)
+            } else {
+                directFileObjects.add(child)
+            }
+        }
+
+        // 1. Check if this leaf folder is a segmented video package (pre-check by filename first!)
+        if (subDirs.isEmpty() && directFileObjects.isNotEmpty()) {
             val matchingM3u8Names = if (parentDir != null) {
                 SegmentClassifier.findMatchingSiblingM3u8Names(dir.name, parentSiblingFileNames)
             } else {
@@ -418,65 +387,105 @@ class QuarkVideoScanner(private val context: Context) {
                 readablePath.contains("m3u8", ignoreCase = true) ||
                 readablePath.contains("video", ignoreCase = true)
 
-            val classification = SegmentClassifier.classifyDirectory(
+            // Zero-stat pre-check using placeholder size 1L
+            val preCheckInfos = directFileObjects.map { f ->
+                FileEntryInfo(name = f.name, sizeBytes = 1L, isDirectory = false, lastModified = 0L)
+            }
+            val preMatch = SegmentClassifier.classifyDirectory(
                 folderName = dir.name,
-                directFiles = directFiles,
+                directFiles = preCheckInfos,
                 hasSiblingM3u8 = matchingM3u8Names.isNotEmpty(),
                 isQuarkContext = isQuarkContext,
                 minChunkThreshold = minChunkThreshold
             )
 
-            if (classification != null) {
-                val companionFiles = if (parentDir != null) {
-                    matchingM3u8Names.mapNotNull { name ->
-                        val f = File(parentDir, name)
-                        if (f.exists() && f.isFile) f else null
-                    }
-                } else {
-                    emptyList()
-                }
-
-                val companionBytes = companionFiles.sumOf { it.length().coerceAtLeast(0L) }
-                val totalBytes = classification.totalBytes + companionBytes
-                val totalCount = classification.fileCount + companionFiles.size
-
-                groups.add(
-                    VideoSegmentGroup(
-                        id = "local_$absPath",
-                        displayName = SegmentClassifier.cleanDisplayName(dir.name),
-                        rawFolderName = dir.name,
-                        displayPath = readablePath,
-                        source = source,
-                        category = classification.category,
-                        fileCount = totalCount,
-                        totalBytes = totalBytes,
-                        lastModified = maxOf(classification.latestModified, dir.lastModified()),
-                        extensionSummary = classification.extensionSummary,
-                        sampleFileNames = classification.sampleFileNames,
-                        target = FileTarget.LocalDirectory(
-                            directoryPath = absPath,
-                            companionFilePaths = companionFiles.map { it.absolutePath }
-                        ),
-                        isSelected = true
+            if (preMatch != null) {
+                // Only now stat the matched segment files to get exact bytes & timestamps
+                val exactInfos = directFileObjects.map { f ->
+                    FileEntryInfo(
+                        name = f.name,
+                        sizeBytes = f.length(),
+                        isDirectory = false,
+                        lastModified = f.lastModified()
                     )
+                }
+                val classification = SegmentClassifier.classifyDirectory(
+                    folderName = dir.name,
+                    directFiles = exactInfos,
+                    hasSiblingM3u8 = matchingM3u8Names.isNotEmpty(),
+                    isQuarkContext = isQuarkContext,
+                    minChunkThreshold = minChunkThreshold
                 )
-                onGroupFound(totalBytes, readablePath)
-                return false
+
+                if (classification != null) {
+                    val companionFiles = if (parentDir != null) {
+                        matchingM3u8Names.mapNotNull { name ->
+                            val f = File(parentDir, name)
+                            if (f.exists() && f.isFile) f else null
+                        }
+                    } else {
+                        emptyList()
+                    }
+
+                    val companionBytes = companionFiles.sumOf { it.length().coerceAtLeast(0L) }
+                    val totalBytes = classification.totalBytes + companionBytes
+                    val totalCount = classification.fileCount + companionFiles.size
+
+                    groups.add(
+                        VideoSegmentGroup(
+                            id = "local_$absPath",
+                            displayName = SegmentClassifier.cleanDisplayName(dir.name),
+                            rawFolderName = dir.name,
+                            displayPath = readablePath,
+                            source = source,
+                            category = classification.category,
+                            fileCount = totalCount,
+                            totalBytes = totalBytes,
+                            lastModified = maxOf(classification.latestModified, dir.lastModified()),
+                            extensionSummary = classification.extensionSummary,
+                            sampleFileNames = classification.sampleFileNames,
+                            target = FileTarget.LocalDirectory(
+                                directoryPath = absPath,
+                                companionFilePaths = companionFiles.map { it.absolutePath }
+                            ),
+                            isSelected = true
+                        )
+                    )
+                    onGroupFound(totalBytes, readablePath)
+                    return false
+                }
             }
         }
 
         // 2. In Full-Storage scan, detect residual junk files (.log/.tmp/.bak/etc.) & leftover .apk files
-        //    inside mixed directories without touching normal files in the same directory!
-        if (isFullScan && directFiles.isNotEmpty()) {
+        //    ONLY stat files whose filename matches junk or APK rules!
+        if (isFullScan && directFileObjects.isNotEmpty()) {
             val junkEntries = mutableListOf<Pair<File, FileEntryInfo>>()
             val apkEntries = mutableListOf<Pair<File, FileEntryInfo>>()
 
-            for (i in directFiles.indices) {
-                val info = directFiles[i]
-                val fileObj = directFileObjects[i]
+            for (fileObj in directFileObjects) {
+                val name = fileObj.name
                 when {
-                    SegmentClassifier.isResidualJunkFileName(info.name) -> junkEntries.add(fileObj to info)
-                    SegmentClassifier.isApkFileName(info.name) -> apkEntries.add(fileObj to info)
+                    SegmentClassifier.isResidualJunkFileName(name) -> {
+                        junkEntries.add(
+                            fileObj to FileEntryInfo(
+                                name = name,
+                                sizeBytes = fileObj.length(),
+                                isDirectory = false,
+                                lastModified = fileObj.lastModified()
+                            )
+                        )
+                    }
+                    SegmentClassifier.isApkFileName(name) -> {
+                        apkEntries.add(
+                            fileObj to FileEntryInfo(
+                                name = name,
+                                sizeBytes = fileObj.length(),
+                                isDirectory = false,
+                                lastModified = fileObj.lastModified()
+                            )
+                        )
+                    }
                 }
             }
 
@@ -531,7 +540,7 @@ class QuarkVideoScanner(private val context: Context) {
                             parentDirectoryPath = absPath,
                             filePaths = apkEntries.map { it.first.absolutePath }
                         ),
-                        isSelected = false // Unchecked by default for safety
+                        isSelected = false
                     )
                 )
                 onGroupFound(totalApkBytes, readablePath)
@@ -539,7 +548,7 @@ class QuarkVideoScanner(private val context: Context) {
         }
 
         // 3. Recurse into subdirectories in parallel across ALL levels (bounded by semaphore)
-        val currentFileNames = directFiles.map { it.name }
+        val currentFileNames = directFileObjects.map { it.name }
         val allSubDirsEmpty = if (subDirs.size >= 2 && depth <= 3) {
             coroutineScope {
                 subDirs.map { sub ->
@@ -591,7 +600,7 @@ class QuarkVideoScanner(private val context: Context) {
             allEmpty
         }
 
-        if (directFiles.isEmpty() && allSubDirsEmpty && depth > 0) {
+        if (directFileObjects.isEmpty() && allSubDirsEmpty && depth > 0) {
             emptyFolders.add(
                 EmptyFolderItem(
                     id = "empty_local_$absPath",
