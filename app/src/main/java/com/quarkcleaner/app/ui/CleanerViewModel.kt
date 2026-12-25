@@ -9,9 +9,10 @@ import com.quarkcleaner.app.model.CleanProgress
 import com.quarkcleaner.app.model.CleanResult
 import com.quarkcleaner.app.model.CustomDirectory
 import com.quarkcleaner.app.model.EmptyFolderItem
+import com.quarkcleaner.app.model.MatchCategory
+import com.quarkcleaner.app.model.ScanMode
 import com.quarkcleaner.app.model.ScanProgress
 import com.quarkcleaner.app.model.SortOrder
-import com.quarkcleaner.app.model.StorageSource
 import com.quarkcleaner.app.model.VideoSegmentGroup
 import com.quarkcleaner.app.scanner.QuarkVideoScanner
 import com.quarkcleaner.app.scanner.VideoCleanerEngine
@@ -24,8 +25,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+enum class CategoryFilter(val label: String) {
+    ALL("全部"),
+    VIDEO_SEGMENTS("分段视频"),
+    APP_CACHE("缓存/日志"),
+    JUNK_FILES("垃圾文件"),
+    APK("安装包")
+}
+
 data class CleanerUiState(
     val hasPublicStoragePermission: Boolean = false,
+    val scanMode: ScanMode = ScanMode.FULL_STORAGE,
     val isScanning: Boolean = false,
     val isCleaning: Boolean = false,
     val hasScannedOnce: Boolean = false,
@@ -36,7 +46,7 @@ data class CleanerUiState(
     val customDirectories: List<CustomDirectory> = emptyList(),
     val scannedRoots: List<String> = emptyList(),
     val sortOrder: SortOrder = SortOrder.SIZE_DESC,
-    val sourceFilter: StorageSource? = null,
+    val categoryFilter: CategoryFilter = CategoryFilter.ALL,
     val deleteCompanionM3u8: Boolean = true,
     val minChunkThreshold: Int = 8,
     val inspectingGroup: VideoSegmentGroup? = null,
@@ -45,10 +55,17 @@ data class CleanerUiState(
 ) {
     val filteredGroups: List<VideoSegmentGroup>
         get() {
-            val filtered = if (sourceFilter == null) {
-                groups
-            } else {
-                groups.filter { it.source == sourceFilter }
+            val filtered = when (categoryFilter) {
+                CategoryFilter.ALL -> groups
+                CategoryFilter.VIDEO_SEGMENTS -> groups.filter {
+                    it.category == MatchCategory.M3U8_PACKAGE ||
+                        it.category == MatchCategory.TS_SEGMENTS ||
+                        it.category == MatchCategory.QUARK_CHUNK_CACHE ||
+                        it.category == MatchCategory.INCOMPLETE_DOWNLOAD
+                }
+                CategoryFilter.APP_CACHE -> groups.filter { it.category == MatchCategory.APP_CACHE_RESIDUAL }
+                CategoryFilter.JUNK_FILES -> groups.filter { it.category == MatchCategory.JUNK_FILES }
+                CategoryFilter.APK -> groups.filter { it.category == MatchCategory.APK_LEFTOVERS }
             }
             return when (sortOrder) {
                 SortOrder.SIZE_DESC -> filtered.sortedByDescending { it.totalBytes }
@@ -89,6 +106,11 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(hasPublicStoragePermission = granted) }
     }
 
+    fun setScanMode(mode: ScanMode) {
+        if (_uiState.value.isScanning || _uiState.value.isCleaning) return
+        _uiState.update { it.copy(scanMode = mode) }
+    }
+
     fun startScan() {
         val state = _uiState.value
         if (state.isCleaning) return
@@ -108,14 +130,15 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update {
                 it.copy(
                     isScanning = true,
-                    scanProgress = ScanProgress(currentLocation = "正在准备扫描..."),
+                    scanProgress = ScanProgress(currentLocation = "正在启动 16 路并发扫描..."),
                     lastCleanResult = null
                 )
             }
 
             runCatching {
                 scanner.scan(
-                    includePublicQuarkDirs = hasPublic,
+                    scanMode = _uiState.value.scanMode,
+                    includePublicStorage = hasPublic,
                     customDirectories = _uiState.value.customDirectories,
                     minChunkThreshold = _uiState.value.minChunkThreshold,
                     onProgress = { progress ->
@@ -130,10 +153,11 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                         groups = summary.groups,
                         emptyFolders = summary.emptyFolders,
                         scannedRoots = summary.scannedRoots,
+                        categoryFilter = CategoryFilter.ALL,
                         snackbarMessage = if (summary.groups.isEmpty() && summary.emptyFolders.isEmpty()) {
-                            "扫描完成，未发现需要清理的分段视频碎片"
+                            "扫描完成，手机非常干净！"
                         } else {
-                            "发现 ${summary.groups.size} 组分段视频，共 ${FormatUtils.formatBytes(summary.groups.sumOf { g -> g.totalBytes })}"
+                            "发现 ${summary.groups.size} 组可清理项，共 ${FormatUtils.formatBytes(summary.groups.sumOf { g -> g.totalBytes })}"
                         }
                     )
                 }
@@ -183,8 +207,8 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(sortOrder = order) }
     }
 
-    fun setSourceFilter(source: StorageSource?) {
-        _uiState.update { it.copy(sourceFilter = source) }
+    fun setCategoryFilter(filter: CategoryFilter) {
+        _uiState.update { it.copy(categoryFilter = filter) }
     }
 
     fun openGroupDetails(group: VideoSegmentGroup) {
@@ -214,7 +238,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                     isCleaning = true,
                     cleanProgress = CleanProgress(
                         totalFiles = targets.sumOf { g -> g.fileCount },
-                        currentGroupName = targets.firstOrNull()?.displayName.orEmpty()
+                        currentGroupName = "正在启动 16 路并发清理..."
                     )
                 )
             }
@@ -233,7 +257,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                     isCleaning = false,
                     groups = state.groups.filterNot { it.id in targetIds },
                     lastCleanResult = result,
-                    snackbarMessage = "已清理 ${result.deletedFiles} 个碎片文件，释放 ${FormatUtils.formatBytes(result.freedBytes)}"
+                    snackbarMessage = "已清理 ${result.deletedFiles} 个文件，释放 ${FormatUtils.formatBytes(result.freedBytes)}"
                 )
             }
         }

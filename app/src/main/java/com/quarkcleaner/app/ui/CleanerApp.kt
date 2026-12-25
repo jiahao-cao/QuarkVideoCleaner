@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -86,8 +87,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.quarkcleaner.app.model.CustomDirectory
 import com.quarkcleaner.app.model.MatchCategory
+import com.quarkcleaner.app.model.ScanMode
 import com.quarkcleaner.app.model.SortOrder
-import com.quarkcleaner.app.model.StorageSource
 import com.quarkcleaner.app.model.VideoSegmentGroup
 import com.quarkcleaner.app.scanner.QuarkVideoScanner
 import com.quarkcleaner.app.util.FormatUtils
@@ -226,12 +227,13 @@ fun CleanerApp(
                     state = state,
                     onRequestStoragePermission = onRequestStoragePermission,
                     onPickCustomDirectory = onPickCustomDirectory,
+                    onChangeScanMode = { viewModel.setScanMode(it) },
                     onStartScan = { viewModel.startScan() },
                     onCancelScan = { viewModel.cancelScan() },
                     onToggleSelect = { viewModel.toggleGroupSelection(it) },
                     onSelectAll = { viewModel.setAllFilteredSelected(it) },
                     onChangeSort = { viewModel.setSortOrder(it) },
-                    onChangeFilter = { viewModel.setSourceFilter(it) },
+                    onChangeCategoryFilter = { viewModel.setCategoryFilter(it) },
                     onOpenDetails = { viewModel.openGroupDetails(it) },
                     onCleanEmptyFolders = { viewModel.cleanEmptyFolders() }
                 )
@@ -383,12 +385,13 @@ private fun CleanTabContent(
     state: CleanerUiState,
     onRequestStoragePermission: () -> Unit,
     onPickCustomDirectory: () -> Unit,
+    onChangeScanMode: (ScanMode) -> Unit,
     onStartScan: () -> Unit,
     onCancelScan: () -> Unit,
     onToggleSelect: (String) -> Unit,
     onSelectAll: (Boolean) -> Unit,
     onChangeSort: (SortOrder) -> Unit,
-    onChangeFilter: (StorageSource?) -> Unit,
+    onChangeCategoryFilter: (CategoryFilter) -> Unit,
     onOpenDetails: (VideoSegmentGroup) -> Unit,
     onCleanEmptyFolders: () -> Unit
 ) {
@@ -489,7 +492,7 @@ private fun CleanTabContent(
                         )
                     } else {
                         Text(
-                            text = if (state.hasScannedOnce) "可释放空间" else "夸克分段视频专清",
+                            text = if (state.hasScannedOnce) "可释放空间" else state.scanMode.label,
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                         )
@@ -501,13 +504,25 @@ private fun CleanTabContent(
                         )
                         Text(
                             text = if (state.hasScannedOnce) {
-                                "发现 ${state.groups.size} 组分段视频 · 共 ${state.totalFragmentFiles} 个小碎片文件"
+                                "发现 ${state.groups.size} 组可清理项 · 共 ${state.totalFragmentFiles} 个文件"
                             } else {
-                                "自动聚合一个视频拆分出的成百上千个 .ts / .m3u8 / 无后缀分片，按视频分组一键清理"
+                                state.scanMode.subtitle
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ScanMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = state.scanMode == mode,
+                                    onClick = { onChangeScanMode(mode) },
+                                    label = { Text(mode.label) }
+                                )
+                            }
+                        }
                         Button(
                             onClick = onStartScan,
                             modifier = Modifier.fillMaxWidth(),
@@ -515,7 +530,9 @@ private fun CleanTabContent(
                         ) {
                             Icon(Icons.Default.Search, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text(if (state.hasScannedOnce) "重新扫描" else "开始扫描夸克碎片")
+                            Text(
+                                if (state.hasScannedOnce) "重新${state.scanMode.label}" else "开始${state.scanMode.label}"
+                            )
                         }
                     }
                 }
@@ -574,26 +591,22 @@ private fun CleanTabContent(
         if (state.groups.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
+                    LazyRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        FilterChip(
-                            selected = state.sourceFilter == null,
-                            onClick = { onChangeFilter(null) },
-                            label = { Text("全部 (${state.groups.size})") }
-                        )
-                        FilterChip(
-                            selected = state.sourceFilter == StorageSource.PUBLIC_QUARK,
-                            onClick = { onChangeFilter(StorageSource.PUBLIC_QUARK) },
-                            label = { Text("夸克默认") }
-                        )
-                        FilterChip(
-                            selected = state.sourceFilter == StorageSource.CUSTOM_SAF,
-                            onClick = { onChangeFilter(StorageSource.CUSTOM_SAF) },
-                            label = { Text("自定义") }
-                        )
+                        items(CategoryFilter.entries) { filter ->
+                            val label = if (filter == CategoryFilter.ALL) {
+                                "${filter.label} (${state.groups.size})"
+                            } else {
+                                filter.label
+                            }
+                            FilterChip(
+                                selected = state.categoryFilter == filter,
+                                onClick = { onChangeCategoryFilter(filter) },
+                                label = { Text(label) }
+                            )
+                        }
                     }
 
                     Row(
@@ -777,12 +790,18 @@ private fun CategoryBadge(category: MatchCategory) {
         MatchCategory.TS_SEGMENTS -> MaterialTheme.colorScheme.secondaryContainer
         MatchCategory.QUARK_CHUNK_CACHE -> MaterialTheme.colorScheme.tertiaryContainer
         MatchCategory.INCOMPLETE_DOWNLOAD -> MaterialTheme.colorScheme.errorContainer
+        MatchCategory.APP_CACHE_RESIDUAL -> MaterialTheme.colorScheme.secondaryContainer
+        MatchCategory.JUNK_FILES -> MaterialTheme.colorScheme.surfaceVariant
+        MatchCategory.APK_LEFTOVERS -> MaterialTheme.colorScheme.tertiaryContainer
     }
     val textColor = when (category) {
         MatchCategory.M3U8_PACKAGE -> MaterialTheme.colorScheme.onPrimaryContainer
         MatchCategory.TS_SEGMENTS -> MaterialTheme.colorScheme.onSecondaryContainer
         MatchCategory.QUARK_CHUNK_CACHE -> MaterialTheme.colorScheme.onTertiaryContainer
         MatchCategory.INCOMPLETE_DOWNLOAD -> MaterialTheme.colorScheme.onErrorContainer
+        MatchCategory.APP_CACHE_RESIDUAL -> MaterialTheme.colorScheme.onSecondaryContainer
+        MatchCategory.JUNK_FILES -> MaterialTheme.colorScheme.onSurfaceVariant
+        MatchCategory.APK_LEFTOVERS -> MaterialTheme.colorScheme.onTertiaryContainer
     }
     Box(
         modifier = Modifier

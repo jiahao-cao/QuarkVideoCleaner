@@ -9,11 +9,14 @@ import com.quarkcleaner.app.model.CustomDirectory
 import com.quarkcleaner.app.model.EmptyFolderItem
 import com.quarkcleaner.app.model.EmptyFolderTarget
 import com.quarkcleaner.app.model.FileTarget
+import com.quarkcleaner.app.model.MatchCategory
+import com.quarkcleaner.app.model.ScanMode
 import com.quarkcleaner.app.model.ScanProgress
 import com.quarkcleaner.app.model.ScanSummary
 import com.quarkcleaner.app.model.StorageSource
 import com.quarkcleaner.app.model.VideoSegmentGroup
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -26,16 +29,19 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class QuarkVideoScanner(private val context: Context) {
 
     companion object {
-        private const val MAX_SCAN_DEPTH = 6
-        private const val MAX_CONCURRENT_SCANS = 6
+        private const val MAX_SCAN_DEPTH_QUARK = 6
+        private const val MAX_SCAN_DEPTH_FULL = 7
+        private const val MAX_CONCURRENT_SCANS = 16
         private const val PROGRESS_THROTTLE_MS = 120L
 
         private val SAF_CHILD_PROJECTION = arrayOf(
@@ -44,6 +50,15 @@ class QuarkVideoScanner(private val context: Context) {
             DocumentsContract.Document.COLUMN_MIME_TYPE,
             DocumentsContract.Document.COLUMN_SIZE,
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+
+        /**
+         * Top-level personal media / system folders skipped during Full-Storage scan
+         * for both safety (never touch user photos/music/game OBBs) and huge speed gains.
+         */
+        private val FULL_SCAN_PROTECTED_TOP_DIRS = setOf(
+            "dcim", "pictures", "music", "alarms", "notifications",
+            "ringtones", "podcasts", "audiobooks", "recordings", "lost.dir"
         )
 
         /**
@@ -68,12 +83,23 @@ class QuarkVideoScanner(private val context: Context) {
         val lastModified: Long
     )
 
+    private data class DirStats(
+        val fileCount: Int,
+        val totalBytes: Long,
+        val latestModified: Long,
+        val extSummary: Map<String, Int>,
+        val samples: List<String>
+    )
+
+    private val scanDispatcher = Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_SCANS)
+
     suspend fun scan(
-        includePublicQuarkDirs: Boolean,
+        scanMode: ScanMode,
+        includePublicStorage: Boolean,
         customDirectories: List<CustomDirectory>,
         minChunkThreshold: Int = 8,
         onProgress: (ScanProgress) -> Unit
-    ): ScanSummary = withContext(Dispatchers.IO) {
+    ): ScanSummary = withContext(scanDispatcher) {
         val groups = Collections.synchronizedList(mutableListOf<VideoSegmentGroup>())
         val emptyFolders = Collections.synchronizedList(mutableListOf<EmptyFolderItem>())
         val visitedLocalPaths = ConcurrentHashMap.newKeySet<String>()
@@ -102,29 +128,45 @@ class QuarkVideoScanner(private val context: Context) {
         }
 
         val externalRoot = Environment.getExternalStorageDirectory()
+        val isFullScan = (scanMode == ScanMode.FULL_STORAGE)
+        val maxDepth = if (isFullScan) MAX_SCAN_DEPTH_FULL else MAX_SCAN_DEPTH_QUARK
 
-        // 1. Collect all local root directories (built-in Quark dirs + fast-path SAF dirs if directly writable)
         val localRootTasks = mutableListOf<Pair<File, StorageSource>>()
         val safOnlyDirs = mutableListOf<CustomDirectory>()
 
-        if (includePublicQuarkDirs) {
-            val candidateRoots = DEFAULT_QUARK_RELATIVE_PATHS
-                .map { rel -> File(externalRoot, rel) }
-                .filter { it.exists() && it.isDirectory && it.canRead() }
-                .let { existing ->
-                    existing.filter { candidate ->
-                        val cPath = candidate.absolutePath
-                        existing.none { other ->
-                            val oPath = other.absolutePath
-                            oPath != cPath && cPath.startsWith(oPath + File.separator)
-                        }
+        if (includePublicStorage) {
+            if (isFullScan) {
+                // Full-phone scan: scan all top-level directories under /storage/emulated/0/ in parallel
+                if (externalRoot.exists() && externalRoot.isDirectory && externalRoot.canRead()) {
+                    scannedRoots.add("全盘内部存储 (/storage/emulated/0)")
+                    val topChildren = externalRoot.listFiles().orEmpty()
+                    for (child in topChildren) {
+                        if (!child.isDirectory || !child.canRead()) continue
+                        val lower = child.name.lowercase(Locale.ROOT)
+                        if (lower in FULL_SCAN_PROTECTED_TOP_DIRS) continue
+                        localRootTasks.add(child to StorageSource.FULL_DEVICE)
                     }
                 }
-            candidateRoots.forEach { localRootTasks.add(it to StorageSource.PUBLIC_QUARK) }
+            } else {
+                // Quark-only fast scan
+                val candidateRoots = DEFAULT_QUARK_RELATIVE_PATHS
+                    .map { rel -> File(externalRoot, rel) }
+                    .filter { it.exists() && it.isDirectory && it.canRead() }
+                    .let { existing ->
+                        existing.filter { candidate ->
+                            val cPath = candidate.absolutePath
+                            existing.none { other ->
+                                val oPath = other.absolutePath
+                                oPath != cPath && cPath.startsWith(oPath + File.separator)
+                            }
+                        }
+                    }
+                candidateRoots.forEach { localRootTasks.add(it to StorageSource.PUBLIC_QUARK) }
+            }
         }
 
         for (customDir in customDirectories) {
-            val fastLocalFile = if (includePublicQuarkDirs) {
+            val fastLocalFile = if (includePublicStorage) {
                 tryResolvePrimarySafToLocalFile(customDir.uriString, externalRoot)
             } else {
                 null
@@ -136,19 +178,22 @@ class QuarkVideoScanner(private val context: Context) {
             }
         }
 
-        // 2. Scan local roots + SAF roots concurrently
         coroutineScope {
             val localJobs = localRootTasks.map { (root, source) ->
-                async(Dispatchers.IO) {
+                async(scanDispatcher) {
                     val relativeRoot = toReadableLocalPath(root, externalRoot)
-                    scannedRoots.add(relativeRoot)
+                    if (!isFullScan) {
+                        scannedRoots.add(relativeRoot)
+                    }
                     scanLocalDirectory(
                         dir = root,
                         externalRoot = externalRoot,
                         source = source,
+                        isFullScan = isFullScan,
                         parentSiblingFileNames = emptyList(),
                         parentDir = null,
-                        depth = 0,
+                        depth = if (isFullScan) 1 else 0,
+                        maxDepth = maxDepth,
                         minChunkThreshold = minChunkThreshold,
                         visitedPaths = visitedLocalPaths,
                         groups = groups,
@@ -167,7 +212,7 @@ class QuarkVideoScanner(private val context: Context) {
             }
 
             val safJobs = safOnlyDirs.map { customDir ->
-                async(Dispatchers.IO) {
+                async(scanDispatcher) {
                     val treeUri = Uri.parse(customDir.uriString)
                     val rootDocId = runCatching {
                         DocumentsContract.getTreeDocumentId(treeUri)
@@ -184,6 +229,7 @@ class QuarkVideoScanner(private val context: Context) {
                         pathPrefix = rootLabel,
                         parentSiblingFiles = emptyList(),
                         depth = 0,
+                        maxDepth = maxDepth,
                         minChunkThreshold = minChunkThreshold,
                         groups = groups,
                         emptyFolders = emptyFolders,
@@ -215,10 +261,6 @@ class QuarkVideoScanner(private val context: Context) {
         )
     }
 
-    /**
-     * Fast-path: When All Files Access is granted and a SAF URI points to primary shared storage
-     * (e.g. `primary:Download/Quark`), convert it to direct `java.io.File` to bypass SAF IPC completely.
-     */
     private fun tryResolvePrimarySafToLocalFile(uriString: String, externalRoot: File): File? {
         return runCatching {
             val uri = Uri.parse(uriString)
@@ -226,8 +268,7 @@ class QuarkVideoScanner(private val context: Context) {
             val docId = DocumentsContract.getTreeDocumentId(uri)
             if (!docId.startsWith("primary:", ignoreCase = true)) return null
             val relPath = docId.substringAfter(':')
-            // Never bypass SAF for Android/data or Android/obb on Android 11+
-            val normalizedRel = relPath.lowercase()
+            val normalizedRel = relPath.lowercase(Locale.ROOT)
             if (normalizedRel.startsWith("android/data") || normalizedRel.startsWith("android/obb")) {
                 return null
             }
@@ -239,9 +280,11 @@ class QuarkVideoScanner(private val context: Context) {
         dir: File,
         externalRoot: File,
         source: StorageSource,
+        isFullScan: Boolean,
         parentSiblingFileNames: List<String>,
         parentDir: File?,
         depth: Int,
+        maxDepth: Int,
         minChunkThreshold: Int,
         visitedPaths: MutableSet<String>,
         groups: MutableList<VideoSegmentGroup>,
@@ -251,18 +294,53 @@ class QuarkVideoScanner(private val context: Context) {
         onGroupFound: (Long, String) -> Unit
     ): Boolean {
         coroutineContext.ensureActive()
-        if (depth > MAX_SCAN_DEPTH) return false
+        if (depth > maxDepth) return false
 
         val absPath = dir.absolutePath
         if (!visitedPaths.add(absPath)) return false
 
         val readablePath = toReadableLocalPath(dir, externalRoot)
+        // Skip Android/obb (game data) and unreadable Android/data in full scan
+        if (isFullScan) {
+            val lowerPath = readablePath.lowercase(Locale.ROOT)
+            if (lowerPath == "android/obb" || lowerPath.startsWith("android/obb/")) {
+                return false
+            }
+        }
+
         onDirVisited(readablePath)
 
+        // In full-phone scan, if this folder is explicitly a residual cache/temp/log directory,
+        // aggregate its entire subtree in one pass and don't recurse further!
+        if (isFullScan && depth >= 2 && SegmentClassifier.isResidualCacheFolderName(dir.name)) {
+            val stats = computeSubtreeStatsFast(dir)
+            if (stats.fileCount > 0 && stats.totalBytes > 0L) {
+                groups.add(
+                    VideoSegmentGroup(
+                        id = "cache_local_$absPath",
+                        displayName = "${dir.parentFile?.name ?: "应用"} / ${dir.name}",
+                        rawFolderName = dir.name,
+                        displayPath = readablePath,
+                        source = source,
+                        category = MatchCategory.APP_CACHE_RESIDUAL,
+                        fileCount = stats.fileCount,
+                        totalBytes = stats.totalBytes,
+                        lastModified = maxOf(stats.latestModified, dir.lastModified()),
+                        extensionSummary = stats.extSummary,
+                        sampleFileNames = stats.samples,
+                        target = FileTarget.LocalDirectory(directoryPath = absPath),
+                        isSelected = true
+                    )
+                )
+                onGroupFound(stats.totalBytes, readablePath)
+                return false
+            }
+        }
+
         val directFiles = mutableListOf<FileEntryInfo>()
+        val directFileObjects = mutableListOf<File>()
         val subDirs = mutableListOf<File>()
 
-        // Use NIO DirectoryStream + single BasicFileAttributes stat per entry (3x fewer syscalls than File API)
         val listedOk = runCatching {
             Files.newDirectoryStream(dir.toPath()).use { stream ->
                 for (entry in stream) {
@@ -272,9 +350,11 @@ class QuarkVideoScanner(private val context: Context) {
 
                     if (attrs.isSymbolicLink) continue
                     val name = entry.fileName?.toString() ?: continue
+                    val fileObj = entry.toFile()
                     if (attrs.isDirectory) {
-                        subDirs.add(entry.toFile())
+                        subDirs.add(fileObj)
                     } else if (attrs.isRegularFile) {
+                        directFileObjects.add(fileObj)
                         directFiles.add(
                             FileEntryInfo(
                                 name = name,
@@ -288,12 +368,12 @@ class QuarkVideoScanner(private val context: Context) {
             }
             true
         }.getOrElse {
-            // Fallback to classic File.listFiles() if NIO fails on any OEM filesystem
             val children = dir.listFiles() ?: return false
             for (child in children) {
                 if (child.isDirectory) {
                     subDirs.add(child)
                 } else {
+                    directFileObjects.add(child)
                     directFiles.add(
                         FileEntryInfo(
                             name = child.name,
@@ -324,7 +404,7 @@ class QuarkVideoScanner(private val context: Context) {
             return true
         }
 
-        // Check if this leaf folder is a segmented video package
+        // 1. Check if this leaf folder is a segmented video package
         if (subDirs.isEmpty()) {
             val matchingM3u8Names = if (parentDir != null) {
                 SegmentClassifier.findMatchingSiblingM3u8Names(dir.name, parentSiblingFileNames)
@@ -332,11 +412,17 @@ class QuarkVideoScanner(private val context: Context) {
                 emptyList()
             }
 
+            val isQuarkContext = !isFullScan ||
+                readablePath.contains("quark", ignoreCase = true) ||
+                readablePath.contains("ucdownload", ignoreCase = true) ||
+                readablePath.contains("m3u8", ignoreCase = true) ||
+                readablePath.contains("video", ignoreCase = true)
+
             val classification = SegmentClassifier.classifyDirectory(
                 folderName = dir.name,
                 directFiles = directFiles,
                 hasSiblingM3u8 = matchingM3u8Names.isNotEmpty(),
-                isQuarkContext = true,
+                isQuarkContext = isQuarkContext,
                 minChunkThreshold = minChunkThreshold
             )
 
@@ -379,20 +465,95 @@ class QuarkVideoScanner(private val context: Context) {
             }
         }
 
-        // Recurse into subdirectories (parallel at shallow depths for multi-core I/O throughput)
+        // 2. In Full-Storage scan, detect residual junk files (.log/.tmp/.bak/etc.) & leftover .apk files
+        //    inside mixed directories without touching normal files in the same directory!
+        if (isFullScan && directFiles.isNotEmpty()) {
+            val junkEntries = mutableListOf<Pair<File, FileEntryInfo>>()
+            val apkEntries = mutableListOf<Pair<File, FileEntryInfo>>()
+
+            for (i in directFiles.indices) {
+                val info = directFiles[i]
+                val fileObj = directFileObjects[i]
+                when {
+                    SegmentClassifier.isResidualJunkFileName(info.name) -> junkEntries.add(fileObj to info)
+                    SegmentClassifier.isApkFileName(info.name) -> apkEntries.add(fileObj to info)
+                }
+            }
+
+            if (junkEntries.isNotEmpty()) {
+                val totalJunkBytes = junkEntries.sumOf { it.second.sizeBytes.coerceAtLeast(0L) }
+                if (totalJunkBytes > 0L || junkEntries.size >= 2) {
+                    val extMap = junkEntries.groupingBy {
+                        val dot = it.second.name.lastIndexOf('.')
+                        if (dot > 0) it.second.name.substring(dot).lowercase(Locale.ROOT) else "杂项"
+                    }.eachCount()
+
+                    groups.add(
+                        VideoSegmentGroup(
+                            id = "junk_files_$absPath",
+                            displayName = "${dir.name} 中的残留垃圾文件",
+                            rawFolderName = dir.name,
+                            displayPath = readablePath,
+                            source = source,
+                            category = MatchCategory.JUNK_FILES,
+                            fileCount = junkEntries.size,
+                            totalBytes = totalJunkBytes,
+                            lastModified = junkEntries.maxOfOrNull { it.second.lastModified } ?: dir.lastModified(),
+                            extensionSummary = extMap,
+                            sampleFileNames = junkEntries.take(6).map { it.second.name },
+                            target = FileTarget.LocalFileList(
+                                parentDirectoryPath = absPath,
+                                filePaths = junkEntries.map { it.first.absolutePath }
+                            ),
+                            isSelected = true
+                        )
+                    )
+                    onGroupFound(totalJunkBytes, readablePath)
+                }
+            }
+
+            if (apkEntries.isNotEmpty()) {
+                val totalApkBytes = apkEntries.sumOf { it.second.sizeBytes.coerceAtLeast(0L) }
+                groups.add(
+                    VideoSegmentGroup(
+                        id = "apk_files_$absPath",
+                        displayName = "${dir.name} 中的残留安装包",
+                        rawFolderName = dir.name,
+                        displayPath = readablePath,
+                        source = source,
+                        category = MatchCategory.APK_LEFTOVERS,
+                        fileCount = apkEntries.size,
+                        totalBytes = totalApkBytes,
+                        lastModified = apkEntries.maxOfOrNull { it.second.lastModified } ?: dir.lastModified(),
+                        extensionSummary = mapOf(".apk" to apkEntries.size),
+                        sampleFileNames = apkEntries.take(6).map { it.second.name },
+                        target = FileTarget.LocalFileList(
+                            parentDirectoryPath = absPath,
+                            filePaths = apkEntries.map { it.first.absolutePath }
+                        ),
+                        isSelected = false // Unchecked by default for safety
+                    )
+                )
+                onGroupFound(totalApkBytes, readablePath)
+            }
+        }
+
+        // 3. Recurse into subdirectories in parallel across ALL levels (bounded by semaphore)
         val currentFileNames = directFiles.map { it.name }
-        val allSubDirsEmpty = if (depth <= 1 && subDirs.size >= 2) {
+        val allSubDirsEmpty = if (subDirs.size >= 2 && depth <= 3) {
             coroutineScope {
                 subDirs.map { sub ->
-                    async(Dispatchers.IO) {
+                    async(scanDispatcher) {
                         concurrencyGate.withPermit {
                             scanLocalDirectory(
                                 dir = sub,
                                 externalRoot = externalRoot,
                                 source = source,
+                                isFullScan = isFullScan,
                                 parentSiblingFileNames = currentFileNames,
                                 parentDir = dir,
                                 depth = depth + 1,
+                                maxDepth = maxDepth,
                                 minChunkThreshold = minChunkThreshold,
                                 visitedPaths = visitedPaths,
                                 groups = groups,
@@ -412,9 +573,11 @@ class QuarkVideoScanner(private val context: Context) {
                     dir = sub,
                     externalRoot = externalRoot,
                     source = source,
+                    isFullScan = isFullScan,
                     parentSiblingFileNames = currentFileNames,
                     parentDir = dir,
                     depth = depth + 1,
+                    maxDepth = maxDepth,
                     minChunkThreshold = minChunkThreshold,
                     visitedPaths = visitedPaths,
                     groups = groups,
@@ -444,10 +607,48 @@ class QuarkVideoScanner(private val context: Context) {
         return false
     }
 
-    /**
-     * High-speed SAF scanner using a SINGLE ContentResolver.query() per directory
-     * instead of DocumentFile (eliminating 4x per-file IPC queries — 100x faster on large segment folders).
-     */
+    private fun computeSubtreeStatsFast(root: File): DirStats {
+        var fileCount = 0
+        var totalBytes = 0L
+        var latestModified = 0L
+        val extCounts = linkedMapOf<String, Int>()
+        val samples = mutableListOf<String>()
+
+        val stack = ArrayDeque<File>()
+        stack.add(root)
+
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            val children = current.listFiles() ?: continue
+            for (child in children) {
+                if (child.isDirectory) {
+                    stack.add(child)
+                } else {
+                    fileCount++
+                    totalBytes += child.length().coerceAtLeast(0L)
+                    val mod = child.lastModified()
+                    if (mod > latestModified) latestModified = mod
+                    if (samples.size < 6) samples.add(child.name)
+                    val dot = child.name.lastIndexOf('.')
+                    val ext = if (dot > 0 && dot < child.name.length - 1) {
+                        child.name.substring(dot).lowercase(Locale.ROOT)
+                    } else {
+                        "无后缀"
+                    }
+                    extCounts[ext] = (extCounts[ext] ?: 0) + 1
+                }
+            }
+        }
+
+        return DirStats(
+            fileCount = fileCount,
+            totalBytes = totalBytes,
+            latestModified = latestModified,
+            extSummary = extCounts.entries.sortedByDescending { it.value }.take(6).associate { it.key to it.value },
+            samples = samples
+        )
+    }
+
     private suspend fun scanSafDirectoryFast(
         treeUri: Uri,
         treeUriString: String,
@@ -456,6 +657,7 @@ class QuarkVideoScanner(private val context: Context) {
         pathPrefix: String,
         parentSiblingFiles: List<SafChildRecord>,
         depth: Int,
+        maxDepth: Int,
         minChunkThreshold: Int,
         groups: MutableList<VideoSegmentGroup>,
         emptyFolders: MutableList<EmptyFolderItem>,
@@ -464,7 +666,7 @@ class QuarkVideoScanner(private val context: Context) {
         onGroupFound: (Long, String) -> Unit
     ): Boolean {
         coroutineContext.ensureActive()
-        if (depth > MAX_SCAN_DEPTH) return false
+        if (depth > maxDepth) return false
 
         onDirVisited(pathPrefix)
 
@@ -557,10 +759,10 @@ class QuarkVideoScanner(private val context: Context) {
             }
         }
 
-        val allSubDirsEmpty = if (depth <= 1 && subDirs.size >= 2) {
+        val allSubDirsEmpty = if (subDirs.size >= 2 && depth <= 2) {
             coroutineScope {
                 subDirs.map { sub ->
-                    async(Dispatchers.IO) {
+                    async(scanDispatcher) {
                         concurrencyGate.withPermit {
                             scanSafDirectoryFast(
                                 treeUri = treeUri,
@@ -570,6 +772,7 @@ class QuarkVideoScanner(private val context: Context) {
                                 pathPrefix = "$pathPrefix/${sub.name}",
                                 parentSiblingFiles = directSafFiles,
                                 depth = depth + 1,
+                                maxDepth = maxDepth,
                                 minChunkThreshold = minChunkThreshold,
                                 groups = groups,
                                 emptyFolders = emptyFolders,
@@ -592,6 +795,7 @@ class QuarkVideoScanner(private val context: Context) {
                     pathPrefix = "$pathPrefix/${sub.name}",
                     parentSiblingFiles = directSafFiles,
                     depth = depth + 1,
+                    maxDepth = maxDepth,
                     minChunkThreshold = minChunkThreshold,
                     groups = groups,
                     emptyFolders = emptyFolders,

@@ -41,6 +41,38 @@ object SegmentClassifier {
     private val numericChunkRegex = Regex("^(?:seg|chunk|part|slice|frag|video|index|file)?[_\\-.]?\\d{1,7}$", RegexOption.IGNORE_CASE)
     private val hexHashRegex = Regex("^[0-9a-f]{8,64}$", RegexOption.IGNORE_CASE)
 
+    // Residual cache/temp/log directory names safe to clean in full-phone scan
+    private val residualCacheFolderNames = setOf(
+        "cache", ".cache", "temp", ".temp", "tmp", ".tmp",
+        "log", "logs", ".log", ".logs", "xlog", "tbslog", "crash", "tombstones",
+        "ad_cache", "adcache", "splash_ad", "splashad", "pangle", "bytedance_ad",
+        "image_cache", "img_cache", "video_cache", "webview_cache", "http_cache",
+        "bugly", "umeng", "tlog", "alog", "anet_log", "miui_log"
+    )
+
+    // Individual junk file extensions safe to delete inside mixed folders (e.g. /Download)
+    private val residualJunkFileExtensions = setOf(
+        "log", "tmp", "temp", "bak", "old", "dmp", "chk",
+        "crdownload", "qkdownload", "downloading", "part", "uc!", "aria2"
+    )
+
+    private val residualJunkExactNames = setOf("thumbs.db", ".ds_store", "desktop.ini")
+
+    fun isResidualCacheFolderName(folderName: String): Boolean {
+        return folderName.lowercase(Locale.ROOT) in residualCacheFolderNames
+    }
+
+    fun isResidualJunkFileName(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.ROOT)
+        if (lower in residualJunkExactNames) return true
+        val ext = extractExtension(lower)
+        return ext in residualJunkFileExtensions
+    }
+
+    fun isApkFileName(fileName: String): Boolean {
+        return fileName.lowercase(Locale.ROOT).endsWith(".apk")
+    }
+
     // Upper bound for a single video segment chunk (50 MB)
     private const val MAX_SINGLE_CHUNK_BYTES = 50L * 1024L * 1024L
 

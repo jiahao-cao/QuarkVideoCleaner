@@ -11,41 +11,49 @@ import com.quarkcleaner.app.model.EmptyFolderTarget
 import com.quarkcleaner.app.model.FileTarget
 import com.quarkcleaner.app.model.VideoSegmentGroup
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class VideoCleanerEngine(private val context: Context) {
 
     companion object {
-        private const val LOCAL_DELETE_WORKERS = 8
-        private const val SAF_DELETE_WORKERS = 6
+        // 16 concurrent workers saturate Android 11+ MediaProvider FUSE thread pool
+        private const val LOCAL_DELETE_WORKERS = 16
+        private const val SAF_DELETE_WORKERS = 8
         private const val PROGRESS_THROTTLE_MS = 100L
         private val DOC_ID_ONLY_PROJECTION = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
     }
+
+    private val localDeleteDispatcher = Dispatchers.IO.limitedParallelism(LOCAL_DELETE_WORKERS)
+    private val safDeleteDispatcher = Dispatchers.IO.limitedParallelism(SAF_DELETE_WORKERS)
 
     suspend fun cleanGroups(
         groups: List<VideoSegmentGroup>,
         deleteCompanionM3u8: Boolean = true,
         onProgress: (CleanProgress) -> Unit
-    ): CleanResult = withContext(Dispatchers.IO) {
+    ): CleanResult = withContext(localDeleteDispatcher) {
         val totalFiles = groups.sumOf { it.fileCount }.coerceAtLeast(1)
+        val totalPlannedBytes = groups.sumOf { it.totalBytes }
+        val avgBytesGlobal = (totalPlannedBytes / totalFiles).coerceAtLeast(0L)
+
         val deletedFilesAtomic = AtomicInteger(0)
         val freedBytesAtomic = AtomicLong(0L)
+        val deletedGroupsAtomic = AtomicInteger(0)
+        val failedGroupsAtomic = AtomicInteger(0)
         val lastEmitMs = AtomicLong(0L)
 
-        var deletedGroups = 0
-        var failedGroups = 0
-
-        fun emitProgress(groupName: String, force: Boolean = false) {
+        fun emitProgress(label: String, force: Boolean = false) {
             val now = SystemClock.elapsedRealtime()
             val prev = lastEmitMs.get()
             if (force || now - prev >= PROGRESS_THROTTLE_MS) {
@@ -54,61 +62,142 @@ class VideoCleanerEngine(private val context: Context) {
                         CleanProgress(
                             deletedFiles = deletedFilesAtomic.get().coerceAtMost(totalFiles),
                             totalFiles = totalFiles,
-                            freedBytes = freedBytesAtomic.get(),
-                            currentGroupName = groupName
+                            freedBytes = freedBytesAtomic.get().coerceAtMost(totalPlannedBytes),
+                            currentGroupName = label
                         )
                     )
                 }
             }
         }
 
+        emitProgress("正在准备 16 路并发清理...", force = true)
+
+        val localDirGroups = mutableListOf<Pair<VideoSegmentGroup, FileTarget.LocalDirectory>>()
+        val localFileListGroups = mutableListOf<Pair<VideoSegmentGroup, FileTarget.LocalFileList>>()
+        val safGroups = mutableListOf<Pair<VideoSegmentGroup, FileTarget.SafDirectory>>()
+
         for (group in groups) {
-            coroutineContext.ensureActive()
-            emitProgress(group.displayName, force = true)
-
-            val avgBytesPerFile = if (group.fileCount > 0) {
-                (group.totalBytes / group.fileCount).coerceAtLeast(0L)
-            } else {
-                0L
-            }
-
-            val (groupDeleted, success) = when (val target = group.target) {
-                is FileTarget.LocalDirectory -> deleteLocalGroupParallel(
-                    target = target,
-                    deleteCompanion = deleteCompanionM3u8,
-                    onBatchDeleted = { count ->
-                        deletedFilesAtomic.addAndGet(count)
-                        freedBytesAtomic.addAndGet(count * avgBytesPerFile)
-                        emitProgress(group.displayName)
-                    }
-                )
-
-                is FileTarget.SafDirectory -> deleteSafGroupFast(
-                    group = group,
-                    target = target,
-                    deleteCompanion = deleteCompanionM3u8,
-                    onBatchDeleted = { count, bytes ->
-                        deletedFilesAtomic.addAndGet(count)
-                        freedBytesAtomic.addAndGet(bytes)
-                        emitProgress(group.displayName)
-                    }
-                )
-            }
-
-            if (success || groupDeleted > 0) {
-                deletedGroups++
-            } else {
-                failedGroups++
+            when (val target = group.target) {
+                is FileTarget.LocalDirectory -> localDirGroups.add(group to target)
+                is FileTarget.LocalFileList -> localFileListGroups.add(group to target)
+                is FileTarget.SafDirectory -> safGroups.add(group to target)
             }
         }
 
+        coroutineScope {
+            // 1. Cross-group flattened 16-worker parallel deletion for ALL local files!
+            val localJob = async(localDeleteDispatcher) {
+                if (localDirGroups.isEmpty() && localFileListGroups.isEmpty()) return@async
+
+                val allFilesToDelete = mutableListOf<File>()
+                val dirsToRemoveBottomUp = mutableListOf<File>()
+
+                // Collect files from LocalDirectory groups (including nested cache subdirs)
+                for ((_, target) in localDirGroups) {
+                    coroutineContext.ensureActive()
+                    val rootDir = File(target.directoryPath)
+                    if (rootDir.exists() && rootDir.isDirectory) {
+                        collectFilesAndDirs(rootDir, allFilesToDelete, dirsToRemoveBottomUp)
+                    }
+                    if (deleteCompanionM3u8) {
+                        target.companionFilePaths.forEach { allFilesToDelete.add(File(it)) }
+                    }
+                }
+
+                // Collect specific matched files from LocalFileList groups (never touches parent folder!)
+                for ((_, target) in localFileListGroups) {
+                    target.filePaths.forEach { allFilesToDelete.add(File(it)) }
+                }
+
+                // Delete ALL files across ALL groups in 16 parallel workers
+                if (allFilesToDelete.isNotEmpty()) {
+                    val workerCount = LOCAL_DELETE_WORKERS.coerceAtMost(allFilesToDelete.size)
+                    val chunkSize = ((allFilesToDelete.size + workerCount - 1) / workerCount).coerceAtLeast(1)
+                    val chunks = allFilesToDelete.chunked(chunkSize)
+
+                    coroutineScope {
+                        chunks.map { chunk ->
+                            async(localDeleteDispatcher) {
+                                var batch = 0
+                                for (file in chunk) {
+                                    coroutineContext.ensureActive()
+                                    if (file.delete() || !file.exists()) {
+                                        batch++
+                                        if (batch >= 30) {
+                                            deletedFilesAtomic.addAndGet(batch)
+                                            freedBytesAtomic.addAndGet(batch * avgBytesGlobal)
+                                            emitProgress("16 路并发极速清理中...")
+                                            batch = 0
+                                        }
+                                    }
+                                }
+                                if (batch > 0) {
+                                    deletedFilesAtomic.addAndGet(batch)
+                                    freedBytesAtomic.addAndGet(batch * avgBytesGlobal)
+                                    emitProgress("16 路并发极速清理中...")
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                }
+
+                // Remove now-empty directories deepest-first
+                dirsToRemoveBottomUp
+                    .sortedByDescending { it.absolutePath.length }
+                    .forEach { dir ->
+                        runCatching { dir.delete() }
+                    }
+
+                // Tally local group success
+                for ((_, target) in localDirGroups) {
+                    if (!File(target.directoryPath).exists()) {
+                        deletedGroupsAtomic.incrementAndGet()
+                    } else {
+                        failedGroupsAtomic.incrementAndGet()
+                    }
+                }
+                for ((_, target) in localFileListGroups) {
+                    val anyDeleted = target.filePaths.any { !File(it).exists() }
+                    if (anyDeleted) deletedGroupsAtomic.incrementAndGet() else failedGroupsAtomic.incrementAndGet()
+                }
+            }
+
+            // 2. Concurrent SAF group deletion (one-shot folder delete + parallel fallback)
+            val safJob = async(safDeleteDispatcher) {
+                if (safGroups.isEmpty()) return@async
+                val gate = Semaphore(4)
+                coroutineScope {
+                    safGroups.map { (group, target) ->
+                        async(safDeleteDispatcher) {
+                            gate.withPermit {
+                                val (count, ok) = deleteSafGroupFast(
+                                    group = group,
+                                    target = target,
+                                    deleteCompanion = deleteCompanionM3u8,
+                                    onBatchDeleted = { c, b ->
+                                        deletedFilesAtomic.addAndGet(c)
+                                        freedBytesAtomic.addAndGet(b)
+                                        emitProgress("正在清理 ${group.displayName}")
+                                    }
+                                )
+                                if (ok || count > 0) {
+                                    deletedGroupsAtomic.incrementAndGet()
+                                } else {
+                                    failedGroupsAtomic.incrementAndGet()
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            localJob.await()
+            safJob.await()
+        }
+
+        val failedGroups = failedGroupsAtomic.get()
         val finalDeletedFiles = deletedFilesAtomic.get()
-        // If all groups succeeded, report exact known total bytes rather than integer-division approximation
-        val exactFreedBytes = if (failedGroups == 0) {
-            groups.sumOf { it.totalBytes }
-        } else {
-            freedBytesAtomic.get()
-        }
+        val exactFreedBytes = if (failedGroups == 0) totalPlannedBytes else freedBytesAtomic.get()
 
         onProgress(
             CleanProgress(
@@ -120,15 +209,15 @@ class VideoCleanerEngine(private val context: Context) {
         )
 
         CleanResult(
-            deletedGroups = deletedGroups,
+            deletedGroups = deletedGroupsAtomic.get(),
             deletedFiles = finalDeletedFiles,
             freedBytes = exactFreedBytes,
             failedGroups = failedGroups
         )
     }
 
-    suspend fun cleanEmptyFolders(items: List<EmptyFolderItem>): Int = withContext(Dispatchers.IO) {
-        var deletedCount = 0
+    suspend fun cleanEmptyFolders(items: List<EmptyFolderItem>): Int = withContext(localDeleteDispatcher) {
+        val deletedCount = AtomicInteger(0)
         val sorted = items.sortedByDescending { it.displayPath.length }
         for (item in sorted) {
             coroutineContext.ensureActive()
@@ -139,8 +228,7 @@ class VideoCleanerEngine(private val context: Context) {
                 }
                 is EmptyFolderTarget.SafDocument -> {
                     val treeUri = Uri.parse(target.treeUri)
-                    val isEmpty = isSafDirEmpty(treeUri, target.documentId)
-                    if (isEmpty) {
+                    if (isSafDirEmpty(treeUri, target.documentId)) {
                         val dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, target.documentId)
                         runCatching {
                             DocumentsContract.deleteDocument(context.contentResolver, dirUri)
@@ -150,95 +238,32 @@ class VideoCleanerEngine(private val context: Context) {
                     }
                 }
             }
-            if (deleted) deletedCount++
+            if (deleted) deletedCount.incrementAndGet()
         }
-        deletedCount
+        deletedCount.get()
     }
 
-    private suspend fun deleteLocalGroupParallel(
-        target: FileTarget.LocalDirectory,
-        deleteCompanion: Boolean,
-        onBatchDeleted: (Int) -> Unit
-    ): Pair<Int, Boolean> {
-        val dir = File(target.directoryPath)
-        val deletedTotal = AtomicInteger(0)
-
-        if (dir.exists() && dir.isDirectory) {
-            val entries = mutableListOf<Path>()
-            runCatching {
-                Files.newDirectoryStream(dir.toPath()).use { stream ->
-                    for (entry in stream) {
-                        entries.add(entry)
-                    }
+    private fun collectFilesAndDirs(
+        rootDir: File,
+        filesOut: MutableList<File>,
+        dirsOut: MutableList<File>
+    ) {
+        val stack = ArrayDeque<File>()
+        stack.add(rootDir)
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            dirsOut.add(current)
+            val children = current.listFiles() ?: continue
+            for (child in children) {
+                if (child.isDirectory) {
+                    stack.add(child)
+                } else {
+                    filesOut.add(child)
                 }
-            }.onFailure {
-                dir.listFiles()?.forEach { entries.add(it.toPath()) }
-            }
-
-            if (entries.isNotEmpty()) {
-                val workerCount = LOCAL_DELETE_WORKERS.coerceAtMost(entries.size)
-                val chunkSize = ((entries.size + workerCount - 1) / workerCount).coerceAtLeast(1)
-                val chunks = entries.chunked(chunkSize)
-
-                coroutineScope {
-                    chunks.map { chunk ->
-                        async(Dispatchers.IO) {
-                            var localBatch = 0
-                            for (path in chunk) {
-                                coroutineContext.ensureActive()
-                                val ok = runCatching {
-                                    Files.deleteIfExists(path)
-                                }.getOrElse {
-                                    path.toFile().deleteRecursively()
-                                }
-                                if (ok) {
-                                    deletedTotal.incrementAndGet()
-                                    localBatch++
-                                    if (localBatch >= 25) {
-                                        onBatchDeleted(localBatch)
-                                        localBatch = 0
-                                    }
-                                }
-                            }
-                            if (localBatch > 0) {
-                                onBatchDeleted(localBatch)
-                            }
-                        }
-                    }.awaitAll()
-                }
-            }
-
-            // Remove the now-empty video directory
-            runCatching { Files.deleteIfExists(dir.toPath()) }.onFailure { dir.delete() }
-        }
-
-        if (deleteCompanion) {
-            var companionDeleted = 0
-            for (companionPath in target.companionFilePaths) {
-                coroutineContext.ensureActive()
-                val ok = runCatching {
-                    Files.deleteIfExists(File(companionPath).toPath())
-                }.getOrDefault(false)
-                if (ok) {
-                    deletedTotal.incrementAndGet()
-                    companionDeleted++
-                }
-            }
-            if (companionDeleted > 0) {
-                onBatchDeleted(companionDeleted)
             }
         }
-
-        return deletedTotal.get() to !dir.exists()
     }
 
-    /**
-     * Ultra-fast SAF deletion:
-     * 1. Attempts ONE-SHOT folder deletion (`DocumentsContract.deleteDocument` on the directory URI),
-     *    which deletes the entire folder and all segments natively inside ExternalStorageProvider.
-     * 2. Falls back to single-query + parallel coroutine deletion if the provider doesn't allow
-     *    deleting non-empty directories directly (or if the target is the tree root itself).
-     */
     private suspend fun deleteSafGroupFast(
         group: VideoSegmentGroup,
         target: FileTarget.SafDirectory,
@@ -250,7 +275,6 @@ class VideoCleanerEngine(private val context: Context) {
         val deletedTotal = AtomicInteger(0)
         var folderDeleted = false
 
-        // Fast path: delete the entire folder in ONE IPC call when it's not the tree root
         if (!target.isTreeRoot) {
             folderDeleted = runCatching {
                 DocumentsContract.deleteDocument(context.contentResolver, dirUri)
@@ -263,7 +287,6 @@ class VideoCleanerEngine(private val context: Context) {
             }
         }
 
-        // Fallback path: query all child document IDs in ONE call and delete in parallel
         if (!folderDeleted) {
             val childDocIds = querySafChildDocumentIds(treeUri, target.documentId)
             val avgBytes = if (childDocIds.isNotEmpty()) group.totalBytes / childDocIds.size else 0L
@@ -275,7 +298,7 @@ class VideoCleanerEngine(private val context: Context) {
 
                 coroutineScope {
                     chunks.map { chunk ->
-                        async(Dispatchers.IO) {
+                        async(safDeleteDispatcher) {
                             var localBatch = 0
                             for (childDocId in chunk) {
                                 coroutineContext.ensureActive()
