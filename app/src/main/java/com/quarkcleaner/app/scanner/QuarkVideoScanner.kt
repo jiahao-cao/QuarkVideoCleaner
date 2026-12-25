@@ -187,6 +187,28 @@ class QuarkVideoScanner(private val context: Context) {
         }
 
         coroutineScope {
+            // In Full-Storage mode, run targeted fast scan of Android/data, Android/obb, Android/media
+            // (detects uninstalled app leftovers + installed app cache/ folders without crawling 50k chat photos!)
+            val androidResidualJob = if (includePublicStorage && isFullScan) {
+                async(scanDispatcher) {
+                    scanAndroidResidualsFast(
+                        externalRoot = externalRoot,
+                        groups = groups,
+                        emptyFolders = emptyFolders,
+                        onDirVisited = { pathLabel ->
+                            scannedDirCount.incrementAndGet()
+                            emitProgress(pathLabel)
+                        },
+                        onGroupFound = { bytes, pathLabel ->
+                            totalFoundBytes.addAndGet(bytes)
+                            emitProgress(pathLabel)
+                        }
+                    )
+                }
+            } else {
+                null
+            }
+
             val localJobs = localRootTasks.map { (root, source) ->
                 async(scanDispatcher) {
                     val relativeRoot = toReadableLocalPath(root, externalRoot)
@@ -256,6 +278,7 @@ class QuarkVideoScanner(private val context: Context) {
 
             localJobs.awaitAll()
             safJobs.awaitAll()
+            androidResidualJob?.await()
         }
 
         emitProgress("扫描完成", force = true)
@@ -614,6 +637,126 @@ class QuarkVideoScanner(private val context: Context) {
         }
 
         return false
+    }
+
+    /**
+     * Targeted, super-fast scan of `/Android/data`, `/Android/obb`, and `/Android/media`:
+     * 1. Detects uninstalled app leftovers by comparing folder package names against installed packages.
+     * 2. For installed apps in `Android/data/<pkg>`, only inspects known `cache`/`temp`/`log` subdirs
+     *    (never crawls tens of thousands of chat photos or active game data).
+     */
+    private suspend fun scanAndroidResidualsFast(
+        externalRoot: File,
+        groups: MutableList<VideoSegmentGroup>,
+        emptyFolders: MutableList<EmptyFolderItem>,
+        onDirVisited: (String) -> Unit,
+        onGroupFound: (Long, String) -> Unit
+    ) {
+        val installedPackages = runCatching {
+            context.packageManager.getInstalledApplications(0)
+                .map { it.packageName.lowercase(Locale.ROOT) }
+                .toHashSet()
+        }.getOrDefault(emptySet())
+
+        val androidZones = listOf(
+            Triple(File(externalRoot, "Android/data"), "Android/data", true),
+            Triple(File(externalRoot, "Android/obb"), "Android/obb", true),
+            Triple(File(externalRoot, "Android/media"), "Android/media", false)
+        )
+
+        val safeCacheRelPaths = listOf("cache", "files/cache", "files/temp", "files/tmp", "files/log", "files/logs")
+
+        for ((zoneDir, zoneLabel, defaultSelectUninstalled) in androidZones) {
+            coroutineContext.ensureActive()
+            if (!zoneDir.exists() || !zoneDir.isDirectory || !zoneDir.canRead()) continue
+            onDirVisited(zoneLabel)
+
+            val pkgDirs = zoneDir.listFiles() ?: continue
+            for (pkgDir in pkgDirs) {
+                coroutineContext.ensureActive()
+                if (!pkgDir.isDirectory || !pkgDir.canRead()) continue
+
+                val pkgName = pkgDir.name
+                val lowerPkg = pkgName.lowercase(Locale.ROOT)
+                val readablePkgPath = "$zoneLabel/$pkgName"
+                onDirVisited(readablePkgPath)
+
+                // Check if folder is empty
+                val pkgChildren = pkgDir.list()
+                if (pkgChildren != null && pkgChildren.isEmpty()) {
+                    emptyFolders.add(
+                        EmptyFolderItem(
+                            id = "empty_android_${pkgDir.absolutePath}",
+                            displayName = pkgName,
+                            displayPath = readablePkgPath,
+                            source = StorageSource.FULL_DEVICE,
+                            target = EmptyFolderTarget.LocalPath(pkgDir.absolutePath)
+                        )
+                    )
+                    continue
+                }
+
+                // Only treat folders containing '.' as Android package directories
+                val looksLikePackage = lowerPkg.contains('.') && !lowerPkg.startsWith('.')
+                val isInstalled = installedPackages.isEmpty() || (lowerPkg in installedPackages)
+
+                if (looksLikePackage && !isInstalled) {
+                    // Uninstalled app leftover!
+                    val stats = computeSubtreeStatsFast(pkgDir)
+                    if (stats.fileCount > 0 && stats.totalBytes > 0L) {
+                        groups.add(
+                            VideoSegmentGroup(
+                                id = "uninstalled_${pkgDir.absolutePath}",
+                                displayName = "已卸载残留: $pkgName",
+                                rawFolderName = pkgName,
+                                displayPath = readablePkgPath,
+                                source = StorageSource.FULL_DEVICE,
+                                category = MatchCategory.UNINSTALLED_APP_RESIDUAL,
+                                fileCount = stats.fileCount,
+                                totalBytes = stats.totalBytes,
+                                lastModified = maxOf(stats.latestModified, pkgDir.lastModified()),
+                                extensionSummary = stats.extSummary,
+                                sampleFileNames = stats.samples,
+                                target = FileTarget.LocalDirectory(directoryPath = pkgDir.absolutePath),
+                                isSelected = defaultSelectUninstalled
+                            )
+                        )
+                        onGroupFound(stats.totalBytes, readablePkgPath)
+                    }
+                    continue
+                }
+
+                // For installed apps inside Android/data, ONLY check targeted cache/temp/log folders
+                if (zoneLabel == "Android/data") {
+                    for (rel in safeCacheRelPaths) {
+                        val cacheDir = File(pkgDir, rel)
+                        if (!cacheDir.exists() || !cacheDir.isDirectory || !cacheDir.canRead()) continue
+                        val stats = computeSubtreeStatsFast(cacheDir)
+                        if (stats.fileCount > 0 && stats.totalBytes >= 16 * 1024L) {
+                            val cachePath = "$readablePkgPath/$rel"
+                            groups.add(
+                                VideoSegmentGroup(
+                                    id = "android_cache_${cacheDir.absolutePath}",
+                                    displayName = "$pkgName 外部缓存",
+                                    rawFolderName = cacheDir.name,
+                                    displayPath = cachePath,
+                                    source = StorageSource.FULL_DEVICE,
+                                    category = MatchCategory.APP_CACHE_RESIDUAL,
+                                    fileCount = stats.fileCount,
+                                    totalBytes = stats.totalBytes,
+                                    lastModified = maxOf(stats.latestModified, cacheDir.lastModified()),
+                                    extensionSummary = stats.extSummary,
+                                    sampleFileNames = stats.samples,
+                                    target = FileTarget.LocalDirectory(directoryPath = cacheDir.absolutePath),
+                                    isSelected = true
+                                )
+                            )
+                            onGroupFound(stats.totalBytes, cachePath)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun computeSubtreeStatsFast(root: File): DirStats {

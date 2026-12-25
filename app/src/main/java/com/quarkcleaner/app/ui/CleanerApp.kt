@@ -791,6 +791,7 @@ private fun CategoryBadge(category: MatchCategory) {
         MatchCategory.QUARK_CHUNK_CACHE -> MaterialTheme.colorScheme.tertiaryContainer
         MatchCategory.INCOMPLETE_DOWNLOAD -> MaterialTheme.colorScheme.errorContainer
         MatchCategory.APP_CACHE_RESIDUAL -> MaterialTheme.colorScheme.secondaryContainer
+        MatchCategory.UNINSTALLED_APP_RESIDUAL -> MaterialTheme.colorScheme.errorContainer
         MatchCategory.JUNK_FILES -> MaterialTheme.colorScheme.surfaceVariant
         MatchCategory.APK_LEFTOVERS -> MaterialTheme.colorScheme.tertiaryContainer
     }
@@ -800,6 +801,7 @@ private fun CategoryBadge(category: MatchCategory) {
         MatchCategory.QUARK_CHUNK_CACHE -> MaterialTheme.colorScheme.onTertiaryContainer
         MatchCategory.INCOMPLETE_DOWNLOAD -> MaterialTheme.colorScheme.onErrorContainer
         MatchCategory.APP_CACHE_RESIDUAL -> MaterialTheme.colorScheme.onSecondaryContainer
+        MatchCategory.UNINSTALLED_APP_RESIDUAL -> MaterialTheme.colorScheme.onErrorContainer
         MatchCategory.JUNK_FILES -> MaterialTheme.colorScheme.onSurfaceVariant
         MatchCategory.APK_LEFTOVERS -> MaterialTheme.colorScheme.onTertiaryContainer
     }

@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 enum class CategoryFilter(val label: String) {
     ALL("全部"),
     VIDEO_SEGMENTS("分段视频"),
+    UNINSTALLED("卸载残留"),
     APP_CACHE("缓存/日志"),
     JUNK_FILES("垃圾文件"),
     APK("安装包")
@@ -63,6 +64,7 @@ data class CleanerUiState(
                         it.category == MatchCategory.QUARK_CHUNK_CACHE ||
                         it.category == MatchCategory.INCOMPLETE_DOWNLOAD
                 }
+                CategoryFilter.UNINSTALLED -> groups.filter { it.category == MatchCategory.UNINSTALLED_APP_RESIDUAL }
                 CategoryFilter.APP_CACHE -> groups.filter { it.category == MatchCategory.APP_CACHE_RESIDUAL }
                 CategoryFilter.JUNK_FILES -> groups.filter { it.category == MatchCategory.JUNK_FILES }
                 CategoryFilter.APK -> groups.filter { it.category == MatchCategory.APK_LEFTOVERS }

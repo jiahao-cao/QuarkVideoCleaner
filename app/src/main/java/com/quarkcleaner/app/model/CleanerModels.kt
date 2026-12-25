@@ -17,6 +17,7 @@ enum class MatchCategory(val label: String, val description: String, val default
     QUARK_CHUNK_CACHE("视频分片缓存", "下载目录中的大量数字/无后缀分片文件", true),
     INCOMPLETE_DOWNLOAD("未完成碎片", "残留的临时/未完成下载分片文件", true),
     APP_CACHE_RESIDUAL("缓存/日志目录", "应用残留的 cache、temp、log、广告缓存等目录", true),
+    UNINSTALLED_APP_RESIDUAL("卸载残留", "已卸载软件遗留在 Android/data、obb 或 media 中的残留目录", true),
     JUNK_FILES("残留垃圾文件", "混合目录中残留的 .log / .tmp / .bak 等垃圾文件（仅删垃圾，不碰正常文件）", true),
     APK_LEFTOVERS("残留安装包", "下载或聊天目录中残留的 .apk 安装包（默认不勾选，按需清理）", false)
 }
